@@ -1,0 +1,36 @@
+# === Large data and metadata files (DO NOT push to git) ===
+data/
+*.nii
+*.nii.gz
+*.hdf5
+*.mat
+
+# === Generated outputs & Data ===
+outputs/
+outputs_ridge/
+stimuli/
+features.pt
+features_*.pt
+
+# === Python ===
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+
+# === Jupyter ===
+.ipynb_checkpoints/
+
+# === OS ===
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === IDE ===
+.vscode/
+.idea/
+*.swp
+*.swo

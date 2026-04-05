@@ -1,0 +1,88 @@
+# =============================================================================
+# Config: fMRI → Image Reconstruction Pipeline (Brain2CLIP + Stable Diffusion)
+# =============================================================================
+# Sửa file này thay vì sửa code.
+# Chạy: python src/decoding/train.py --config configs/brain2clip.yaml
+
+# --- Dữ liệu fMRI ---
+data:
+  # Danh sách các file beta (có thể dùng nhiều sessions để tăng data)
+  beta_files:
+    - "data/betas_session01.nii.gz"
+    - "data/betas_session02.nii.gz"   # Bỏ comment để thêm session
+    - "data/betas_session03.nii.gz"
+    - "data/betas_session04.nii.gz"
+    - "data/betas_session05.nii.gz"
+
+  # File CLIP embeddings (ground truth) - tạo bằng src/extract_features.py
+  clip_features: "data/clip_features.pt"
+
+  # Chọn voxels nào để dùng
+  # Options: "top_k" | "roi" | "mask"
+  voxel_selection: "roi"
+  
+  # File mask/ROI (nếu chọn "roi" hoặc "mask")
+  mask_file: "data/prf-visualrois.nii.gz"
+  
+  # Danh sách ROI IDs muốn lấy (1=V1, 2=V2, 3=V3, 4=V4)
+  roi_ids: [1, 2, 3, 4]
+
+  top_k_voxels: 10000     # Vẫn giữ lại nếu bạn muốn chuyển về "top_k" sau này
+
+  # Phần trăm dữ liệu dùng để validate (không train)
+  val_fraction: 0.15
+  seed: 42
+
+# --- Mô hình Brain2CLIP ---
+model:
+  # Chiều output = chiều CLIP embedding
+  # CLIP ViT-B/32: 512, CLIP ViT-L/14: 768
+  # Dùng 768 để khớp với SD Image Variations pipeline (ViT-L/14)
+  clip_dim: 768
+
+  # Kiến trúc các lớp ẩn của MLP
+  hidden_dims: [4096, 2048, 1024]
+
+  # Tỉ lệ dropout (regularization)
+  dropout: 0.3
+
+# --- Training ---
+training:
+  epochs: 200
+  batch_size: 64          # Tăng nếu GPU có nhiều VRAM (A100: có thể tăng lên 256)
+  learning_rate: 3e-4
+  weight_decay: 1e-2
+  scheduler: "cosine"     # "cosine" | "step" | null
+
+  # Lưu checkpoint
+  output_dir: "outputs/brain2clip"
+  save_every: 20          # Lưu checkpoint mỗi N epochs
+
+# --- Stable Diffusion Generation ---
+generation:
+  # Model Stable Diffusion dùng để vẽ ảnh
+  # "lambdalabs/sd-image-variations-diffusers" nhận CLIP image embeddings (~3.5GB)
+  diffusion_model: "lambdalabs/sd-image-variations-diffusers"
+
+  # Số bước denoising (nhiều hơn = chất lượng tốt hơn, chậm hơn)
+  n_inference_steps: 50
+
+  # Guidance scale: cao hơn = bám sát embedding hơn nhưng ít đa dạng hơn
+  guidance_scale: 7.5
+
+  # Kích thước ảnh output
+  height: 512
+  width: 512
+
+  # Lưu ảnh tái tạo
+  output_dir: "outputs/reconstructions"
+
+# --- Evaluation ---
+evaluation:
+  output_dir: "outputs/eval"
+  # Metrics cần tính
+  metrics:
+    - "pixel_correlation"   # Pearson r giữa pixel ảnh gốc và tái tạo
+    - "ssim"                # Structural Similarity Index
+    - "clip_cosine"         # Cosine similarity trong CLIP space
+    - "retrieval"           # Top-1, Top-5 image retrieval accuracy
