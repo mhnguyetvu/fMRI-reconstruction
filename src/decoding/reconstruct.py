@@ -166,8 +166,8 @@ def main():
                         help="Max number of trials to reconstruct from val set.")
     parser.add_argument("--guidance_scale", type=float, default=None)
     parser.add_argument("--n_inference_steps", type=int, default=None)
-    parser.add_argument("--image_dir", type=str, default="stimuli/session01",
-                        help="Directory with original images (for comparison).")
+    parser.add_argument("--image_dir", type=str, default="stimuli/nsd_images",
+                        help="Directory with original NSD images (for comparison).")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -196,23 +196,63 @@ def main():
     output_dir         = Path(args.output_dir or gen_cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load fMRI data (all sessions used during training)
+    # Load fMRI data using saved voxel indices from training
     beta_files = cfg["data"]["beta_files"]
+    ckpt_dir = Path(args.checkpoint).parent
+    saved_voxel_indices = np.load(str(ckpt_dir / "voxel_indices.npy"))
+
     all_fmri = []
     for i, beta_path in enumerate(beta_files):
-        fmri_data_session, _ = load_beta_data(
-            beta_path=beta_path,
-            voxel_selection=cfg["data"]["voxel_selection"],
-            top_k=cfg["data"]["top_k_voxels"],
-            mask_path=cfg["data"].get("mask_file"),
-            roi_ids=cfg["data"].get("roi_ids"),
-            trial_axis=3,
-        )
+        if i == 0:
+            fmri_data_session, _ = load_beta_data(
+                beta_path=beta_path,
+                voxel_selection=cfg["data"]["voxel_selection"],
+                top_k=cfg["data"]["top_k_voxels"],
+                mask_path=cfg["data"].get("mask_file"),
+                roi_ids=cfg["data"].get("roi_ids"),
+                trial_axis=3,
+            )
+        else:
+            import nibabel as nib
+            print(f"\n[dataset] Loading beta file: {beta_path}")
+            img = nib.load(beta_path)
+            data = img.get_fdata(dtype=np.float32)
+            print(f"[dataset] Data loaded. Shape: {data.shape}")
+            n_trials = data.shape[3]
+            flat = data.reshape(-1, n_trials)
+            fmri_data_session = flat[saved_voxel_indices, :].T
+            del data, flat
+            print(f"[dataset] Final fMRI matrix: {fmri_data_session.shape}")
         all_fmri.append(fmri_data_session)
         print(f"  Session {i+1}: {fmri_data_session.shape}")
     
-    fmri_data = np.vstack(all_fmri)
-    print(f"  Total fMRI data loaded: shape = {fmri_data.shape}")
+    fmri_all = np.vstack(all_fmri)
+    n_sessions = len(beta_files)
+    print(f"  Total fMRI data loaded: shape = {fmri_all.shape}")
+
+    # Build trial→NSD_ID mapping (same as train.py)
+    import scipy.io
+    expdesign_path = cfg["data"].get("expdesign", "data/nsd_expdesign.mat")
+    ed = scipy.io.loadmat(expdesign_path)
+    masterordering = ed["masterordering"].flatten()
+    subjectim = ed["subjectim"]
+
+    n_trials_per_session = 750
+    total_trials = n_sessions * n_trials_per_session
+    trial_nsd_ids = np.array([
+        int(subjectim[0, masterordering[t] - 1]) for t in range(total_trials)
+    ])
+
+    unique_nsd_ids = sorted(set(trial_nsd_ids))
+    print(f"  Unique images: {len(unique_nsd_ids)}")
+
+    # Average fMRI by image (group trials showing same image)
+    fmri_by_image = []
+    for nsd_id in unique_nsd_ids:
+        mask = trial_nsd_ids == nsd_id
+        fmri_by_image.append(fmri_all[mask].mean(axis=0))
+    fmri_data = np.array(fmri_by_image, dtype=np.float32)
+    print(f"  Averaged fMRI by image: {fmri_data.shape}")
 
     # =========================================================================
     # 2. Load CLIP Ground Truth
@@ -221,20 +261,15 @@ def main():
     print("Step 2: Load CLIP ground truth")
     print("=" * 60)
 
-    # Load CLIP ground truth
+    # Load CLIP ground truth (indexed by NSD ID)
     clip_data = torch.load(cfg["data"]["clip_features"], map_location="cpu", weights_only=False)
-    clip_gt_single = clip_data["features"].numpy()
-    file_names = clip_data.get("file_names", None)
-    print(f"  CLIP features (per session): {clip_gt_single.shape}")
+    clip_features_all = clip_data["features"].numpy()
+    nsd_to_idx = clip_data["nsd_to_idx"]
 
-    # Tile CLIP features to match multi-session fMRI data
-    # (same images shown in each session, same order — mirrors train.py logic)
-    n_sessions = len(cfg["data"]["beta_files"])
-    if n_sessions > 1:
-        clip_gt = np.tile(clip_gt_single, (n_sessions, 1))
-    else:
-        clip_gt = clip_gt_single
-    print(f"  CLIP features (tiled): {clip_gt.shape}")
+    # Build clip_gt aligned with unique_nsd_ids order (same as fmri_data)
+    clip_gt = np.array([clip_features_all[nsd_to_idx[nid]] for nid in unique_nsd_ids],
+                       dtype=np.float32)
+    print(f"  CLIP features: {clip_gt.shape}")
 
     # Reproduce train/val split using saved indices (if available)
     ckpt_dir = Path(args.checkpoint).parent
@@ -351,14 +386,11 @@ def main():
         recon_path = output_dir / f"trial_{trial_i:04d}_reconstructed.png"
         recon_img.save(str(recon_path))
 
-        # Find and save original image
+        # Find and save original image by NSD ID
         orig_path = None
-        if image_dir.exists() and file_names is not None:
-            # File names are stored in clip_features.pt in the same order as fMRI trials
-            # trial_i maps to file_names[trial_i] ONLY if sorted order matches trial order
-            # TODO: If your features were extracted with a different ordering than fMRI trials,
-            # you need to align them using session01_image_ids.csv
-            matched_files = sorted(image_dir.glob(f"trial{trial_i:04d}_*.jpg"))
+        if image_dir.exists():
+            nsd_id = unique_nsd_ids[trial_i]
+            matched_files = sorted(image_dir.glob(f"nsd{nsd_id:05d}_*.jpg"))
             if matched_files:
                 orig_path = matched_files[0]
 

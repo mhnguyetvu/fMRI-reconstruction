@@ -118,20 +118,31 @@ def main():
     shared_voxel_indices = None
 
     for i, beta_path in enumerate(beta_files):
-        fmri_data, voxel_indices = load_beta_data(
-            beta_path=beta_path,
-            voxel_selection=cfg["data"]["voxel_selection"],
-            top_k=top_k,
-            mask_path=cfg["data"].get("mask_file"),
-            roi_ids=cfg["data"].get("roi_ids", [1, 2, 3, 4]),
-            trial_axis=3,
-        )
-        if shared_voxel_indices is None:
-            # Use indices from first session as the common voxel set
+        if i == 0:
+            # First session: select voxels normally (top_k by variance, ROI, etc.)
+            fmri_data, voxel_indices = load_beta_data(
+                beta_path=beta_path,
+                voxel_selection=cfg["data"]["voxel_selection"],
+                top_k=top_k,
+                mask_path=cfg["data"].get("mask_file"),
+                roi_ids=cfg["data"].get("roi_ids", [1, 2, 3, 4]),
+                trial_axis=3,
+            )
             shared_voxel_indices = voxel_indices
         else:
-            # Apply same voxel mask for consistency across sessions
-            fmri_data = fmri_data[:, :top_k]
+            # Subsequent sessions: use session 1's voxel indices for alignment
+            import nibabel as nib
+            print(f"\n[dataset] Loading beta file: {beta_path}")
+            img = nib.load(beta_path)
+            data = img.get_fdata(dtype=np.float32)
+            print(f"[dataset] Data loaded. Shape: {data.shape}")
+            # Flatten spatial dims and select same voxels as session 1
+            n_trials = data.shape[3]
+            flat = data.reshape(-1, n_trials)  # (n_voxels_total, n_trials)
+            fmri_data = flat[shared_voxel_indices, :].T  # (n_trials, n_selected)
+            del data, flat
+            print(f"[dataset] Final fMRI matrix: {fmri_data.shape}")
+
         all_fmri.append(fmri_data)
         print(f"  Session {i+1}: {fmri_data.shape}")
 
@@ -140,51 +151,130 @@ def main():
     np.save(str(output_dir / "voxel_indices.npy"), shared_voxel_indices)
 
     # =========================================================================
-    # 2. Load CLIP embeddings  (Y)
+    # 2. Load CLIP embeddings + Build trial→image mapping
     # =========================================================================
-    print("\n[2/5] Loading CLIP ground-truth embeddings...")
+    print("\n[2/5] Loading CLIP embeddings & building trial→image mapping...")
     clip_path = cfg["data"]["clip_features"]
     clip_data = torch.load(clip_path, map_location="cpu", weights_only=False)
-    Y_all = clip_data["features"].numpy()  # (750, 512) per session
+    clip_features = clip_data["features"].numpy()  # (N_images, 768)
+    nsd_to_idx = clip_data["nsd_to_idx"]           # dict: nsd_id → row index
 
-    # If multiple sessions, repeat CLIP features (same images, different trials per session)
+    # Build trial→NSD_ID mapping using NSD experiment design
+    import scipy.io
+    expdesign_path = cfg["data"].get("expdesign", "data/nsd_expdesign.mat")
+    ed = scipy.io.loadmat(expdesign_path)
+    masterordering = ed["masterordering"].flatten()  # (30000,) 1-indexed subj IDs
+    subjectim = ed["subjectim"]                      # (8, 10000) subj→NSD ID
+
     n_sessions = len(beta_files)
-    if n_sessions > 1:
-        # NSD session 01-05 show the same 750 images in the same order
-        # So we tile the CLIP features for each session
-        Y = np.tile(Y_all, (n_sessions, 1))
-    else:
-        Y = Y_all
+    n_trials_per_session = 750
+    total_trials = n_sessions * n_trials_per_session
 
-    print(f"  CLIP features: {Y.shape}  (dim={Y.shape[1]})")
-    assert X.shape[0] == Y.shape[0], \
-        f"fMRI trials ({X.shape[0]}) ≠ CLIP features ({Y.shape[0]})"
+    # For each trial, get its NSD ID
+    trial_nsd_ids = []
+    for t in range(total_trials):
+        subj_img_id = masterordering[t]          # 1-indexed subject-specific ID
+        nsd_id = int(subjectim[0, subj_img_id - 1])  # subject 1, 0-indexed
+        trial_nsd_ids.append(nsd_id)
+    trial_nsd_ids = np.array(trial_nsd_ids)
+
+    unique_nsd_ids = sorted(set(trial_nsd_ids))
+    print(f"  CLIP features: {clip_features.shape}  (dim={clip_features.shape[1]})")
+    print(f"  Sessions: {n_sessions}, Total trials: {total_trials}")
+    print(f"  Unique images across sessions: {len(unique_nsd_ids)}")
+
+    # =========================================================================
+    # 2b. Group by image: average fMRI across repeated presentations
+    # =========================================================================
+    # Different sessions may show different images. Group all trials for
+    # the same image and average their fMRI to reduce noise.
+    n_voxels_total = X.shape[1]
+    X_by_image = []  # (n_unique_images, n_voxels)
+    Y_by_image = []  # (n_unique_images, clip_dim)
+    per_session_data = {}  # nsd_id → list of individual trial fMRI vectors
+
+    for nsd_id in unique_nsd_ids:
+        mask = trial_nsd_ids == nsd_id
+        trials_fmri = X[mask]  # (n_repeats, n_voxels)
+        X_by_image.append(trials_fmri.mean(axis=0))
+
+        # Look up CLIP feature
+        clip_idx = nsd_to_idx[nsd_id]
+        Y_by_image.append(clip_features[clip_idx])
+
+        # Save per-trial data for augmentation
+        per_session_data[nsd_id] = trials_fmri
+
+    X_avg = np.array(X_by_image, dtype=np.float32)  # (n_unique, n_voxels)
+    Y = np.array(Y_by_image, dtype=np.float32)       # (n_unique, 768)
+    n_unique = len(unique_nsd_ids)
+
+    # Count how many images have repeated measurements
+    n_repeated = sum(1 for nid in unique_nsd_ids if len(per_session_data[nid]) > 1)
+    print(f"  Averaged fMRI: {X_avg.shape} ({n_repeated} images with repeats, "
+          f"{n_unique - n_repeated} single-presentation)")
+
+    # Optionally filter to only images with repeated measurements (much cleaner fMRI)
+    min_repeats = cfg["data"].get("min_repeats", 1)
+    if min_repeats > 1:
+        keep_mask = np.array([len(per_session_data[nid]) >= min_repeats for nid in unique_nsd_ids])
+        X_avg = X_avg[keep_mask]
+        Y = Y[keep_mask]
+        kept_nsd_ids = [nid for nid, k in zip(unique_nsd_ids, keep_mask) if k]
+        per_session_data = {nid: per_session_data[nid] for nid in kept_nsd_ids}
+        unique_nsd_ids = kept_nsd_ids
+        n_unique = len(unique_nsd_ids)
+        print(f"  After filtering (min_repeats={min_repeats}): {X_avg.shape}")
+
+    assert X_avg.shape[0] == Y.shape[0], \
+        f"fMRI images ({X_avg.shape[0]}) ≠ CLIP features ({Y.shape[0]})"
 
     # =========================================================================
     # 3. Train / Val split + Normalise
     # =========================================================================
+    # Split by IMAGE (not by trial) to prevent data leakage.
+    # Previously: session-1-trial-0 in train, session-2-trial-0 in val
+    # = same image in both splits → artificially inflated val score.
     print("\n[3/5] Splitting and normalising data...")
-    n = X.shape[0]
+    n = X_avg.shape[0]  # unique images
     n_val = int(n * cfg["data"]["val_fraction"])
     idx = np.random.permutation(n)
     train_idx, val_idx = idx[n_val:], idx[:n_val]
 
     # Normalise brain data (zero mean, unit variance per voxel)
     scaler = StandardScaler()
-    X_train = scaler.fit_transform(X[train_idx]).astype(np.float32)
-    X_val   = scaler.transform(X[val_idx]).astype(np.float32)
+    X_train = scaler.fit_transform(X_avg[train_idx]).astype(np.float32)
+    X_val   = scaler.transform(X_avg[val_idx]).astype(np.float32)
     Y_train = Y[train_idx].astype(np.float32)
     Y_val   = Y[val_idx].astype(np.float32)
 
-    # Save scaler params for inference
+    # Data augmentation: include per-trial (non-averaged) fMRI as noisy variants.
+    # Only for images with multiple presentations (repeated across sessions).
+    aug_X_list = [X_train]
+    aug_Y_list = [Y_train]
+    for i_img in train_idx:
+        nsd_id = unique_nsd_ids[i_img]
+        trials = per_session_data[nsd_id]
+        if len(trials) > 1:
+            # Add each individual trial as augmentation
+            for trial_fmri in trials:
+                aug_X_list.append(scaler.transform(trial_fmri.reshape(1, -1)).astype(np.float32))
+                aug_Y_list.append(Y[i_img:i_img+1].astype(np.float32))
+
+    X_train_aug = np.vstack(aug_X_list)
+    Y_train_aug = np.vstack(aug_Y_list)
+    n_aug = X_train_aug.shape[0] - len(train_idx)
+    print(f"  Train: {X_train_aug.shape[0]} samples "
+          f"({len(train_idx)} averaged + {n_aug} per-trial augmented)")
+    print(f"  Val:   {X_val.shape[0]} samples (averaged fMRI, no leakage)")
+    print(f"  Voxels: {X_train.shape[1]}")
+
+    # Save scaler params & split indices for inference
     np.save(str(output_dir / "scaler_mean.npy"), scaler.mean_)
     np.save(str(output_dir / "scaler_scale.npy"), scaler.scale_)
     np.save(str(output_dir / "val_indices.npy"), val_idx)
     np.save(str(output_dir / "train_indices.npy"), train_idx)
-
-    print(f"  Train: {X_train.shape[0]} samples")
-    print(f"  Val:   {X_val.shape[0]} samples")
-    print(f"  Voxels: {X_train.shape[1]}")
+    np.save(str(output_dir / "unique_nsd_ids.npy"), np.array(unique_nsd_ids))
 
     # DataLoaders
     def make_loader(X, Y, shuffle):
@@ -193,7 +283,7 @@ def main():
                           num_workers=4 if device == "cuda" else 0,
                           pin_memory=(device == "cuda"))
 
-    train_loader = make_loader(X_train, Y_train, shuffle=True)
+    train_loader = make_loader(X_train_aug, Y_train_aug, shuffle=True)
     val_loader   = make_loader(X_val,   Y_val,   shuffle=False)
 
     # =========================================================================
@@ -231,6 +321,8 @@ def main():
 
     best_val_cos = -1.0
     train_log = []
+    patience = cfg["training"].get("early_stopping_patience", 30)
+    epochs_without_improvement = 0
 
     for epoch in range(1, epochs + 1):
         # --- Train ---
@@ -278,6 +370,7 @@ def main():
         # Save best checkpoint
         if v_cos > best_val_cos:
             best_val_cos = v_cos
+            epochs_without_improvement = 0
             torch.save({
                 "epoch": epoch,
                 "model_state": model.state_dict(),
@@ -287,6 +380,13 @@ def main():
                 "hidden_dims": cfg["model"]["hidden_dims"],
                 "dropout": cfg["model"]["dropout"],
             }, str(output_dir / "best_brain2clip.pt"))
+        else:
+            epochs_without_improvement += 1
+
+        # Early stopping
+        if epochs_without_improvement >= patience:
+            print(f"\n  Early stopping at epoch {epoch} (no improvement for {patience} epochs)")
+            break
 
         # Periodic checkpoint
         save_every = cfg["training"]["save_every"]

@@ -9,13 +9,22 @@ data:
   # Danh sách các file beta (có thể dùng nhiều sessions để tăng data)
   beta_files:
     - "data/betas_session01.nii.gz"
-    - "data/betas_session02.nii.gz"   # Bỏ comment để thêm session
+    - "data/betas_session02.nii.gz"
     - "data/betas_session03.nii.gz"
     - "data/betas_session04.nii.gz"
     - "data/betas_session05.nii.gz"
+    - "data/betas_session06.nii.gz"
+    - "data/betas_session07.nii.gz"
+    - "data/betas_session08.nii.gz"
+    - "data/betas_session09.nii.gz"
+    - "data/betas_session10.nii.gz"
+    - "data/betas_session11.nii.gz"
 
-  # File CLIP embeddings (ground truth) - tạo bằng src/extract_features.py
-  clip_features: "data/clip_features.pt"
+  # File CLIP embeddings (ground truth) - tạo bằng src/image_features.py
+  clip_features: "data/clip_features_all.pt"
+
+  # NSD experiment design file (for trial→image mapping across sessions)
+  expdesign: "data/nsd_expdesign.mat"
 
   # Chọn voxels nào để dùng
   # Options: "top_k" | "roi" | "mask"
@@ -31,6 +40,7 @@ data:
 
   # Phần trăm dữ liệu dùng để validate (không train)
   val_fraction: 0.15
+  min_repeats: 2  # Only use images seen ≥2 times (cleaner averaged fMRI)
   seed: 42
 
 # --- Mô hình Brain2CLIP ---
@@ -43,16 +53,19 @@ model:
   # Kiến trúc các lớp ẩn của MLP
   hidden_dims: [4096, 2048, 1024]
 
-  # Tỉ lệ dropout (regularization)
-  dropout: 0.3
+  # Tỉ lệ dropout (regularization) — cao hơn = chống overfitting tốt hơn
+  dropout: 0.5
 
 # --- Training ---
 training:
   epochs: 200
   batch_size: 64          # Tăng nếu GPU có nhiều VRAM (A100: có thể tăng lên 256)
   learning_rate: 3e-4
-  weight_decay: 1e-2
+  weight_decay: 5e-2
   scheduler: "cosine"     # "cosine" | "step" | null
+
+  # Early stopping: dừng nếu val không cải thiện sau N epochs
+  early_stopping_patience: 30
 
   # Lưu checkpoint
   output_dir: "outputs/brain2clip"
